@@ -356,6 +356,12 @@ impl NavinToken {
     /// This avoids the classic ERC-20 race condition present in `approve`.
     /// Self-approval (`owner == spender`) is allowed as a no-op to match the
     /// standard SEP-41/Soroban token interface semantics.
+    ///
+    /// Only a live allowance can be increased, and it keeps its original
+    /// `expiration_ledger`. When there is no allowance entry, or the stored
+    /// one has expired, the call returns `InsufficientAllowance` before any
+    /// write or event: use `approve` to grant a new allowance with an
+    /// explicit expiration instead (issue #1406).
     pub fn increase_allowance(
         env: Env,
         owner: Address,
@@ -373,13 +379,20 @@ impl NavinToken {
             return Err(TokenError::InvalidAmount);
         }
 
-        let current = storage::get_allowance(&env, &owner, &spender);
-        let new_allowance = current.checked_add(delta).ok_or(TokenError::Overflow)?;
+        // Only a live allowance can be raised (issue #1406). A missing or
+        // expired entry has no expiry worth keeping, and copying it onto the
+        // new amount would store an allowance that already reads as 0 while
+        // the `approve` event below reports it as live.
+        let existing = storage::get_allowance_raw(&env, &owner, &spender)
+            .filter(|v| env.ledger().sequence() <= v.expiration_ledger)
+            .ok_or(TokenError::InsufficientAllowance)?;
+        let new_allowance = existing
+            .amount
+            .checked_add(delta)
+            .ok_or(TokenError::Overflow)?;
         // Preserve the existing expiration_ledger (issue #659) — raising an
         // allowance doesn't reset how long it's valid for.
-        let expiration_ledger = storage::get_allowance_raw(&env, &owner, &spender)
-            .map(|v| v.expiration_ledger)
-            .unwrap_or(0);
+        let expiration_ledger = existing.expiration_ledger;
         storage::set_allowance(&env, &owner, &spender, new_allowance, expiration_ledger);
         storage::extend_allowance_ttl(&env, &owner, &spender, 1000, 500000);
 

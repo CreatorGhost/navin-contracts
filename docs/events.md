@@ -2225,6 +2225,7 @@ Emitted when an account approves a spender to transfer tokens on its behalf.
 ### `inc_alw`
 
 Emitted when an allowance is increased via `increase_allowance()`.
+Only a live allowance can be increased: with no allowance entry, or an expired one, the call fails with `InsufficientAllowance` and emits neither `inc_alw` nor `approve`. The `approve` event emitted alongside keeps the allowance's original `expiration_ledger`.
 
 **Topic:** `"inc_alw"`
 **Emitted by:** `increase_allowance`

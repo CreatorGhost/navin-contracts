@@ -1465,3 +1465,120 @@ fn sep41_events_have_address_topics_and_amount_data() {
     );
     assert_eq!(i128::try_from_val(&env, &data).unwrap(), 7);
 }
+
+// ── increase_allowance on missing / expired / live entries (issue #1406) ──
+
+fn raw_allowance(
+    env: &Env,
+    client: &NavinTokenClient,
+    owner: &Address,
+    spender: &Address,
+) -> Option<crate::types::AllowanceValue> {
+    env.as_contract(&client.address, || {
+        crate::storage::get_allowance_raw(env, owner, spender)
+    })
+}
+
+// True when the last invocation published an event whose first topic is `name`.
+fn last_call_emitted(env: &Env, name: &str) -> bool {
+    env.events().all().iter().any(|(_cid, topics, _data)| {
+        topics
+            .get(0)
+            .and_then(|t| Symbol::try_from_val(env, &t).ok())
+            .map(|s| s == Symbol::new(env, name))
+            .unwrap_or(false)
+    })
+}
+
+#[test]
+fn test_increase_allowance_without_prior_approval_is_rejected() {
+    let (env, client, admin) = setup_token_env();
+    initialize_token(&client, &env, &admin, 1_000_000);
+    let spender = Address::generate(&env);
+
+    assert_eq!(
+        client.try_increase_allowance(&admin, &spender, &100),
+        Err(Ok(crate::TokenError::InsufficientAllowance)),
+    );
+
+    // Nothing was written and no live-looking approval was announced.
+    assert_eq!(client.allowance(&admin, &spender), 0);
+    assert!(raw_allowance(&env, &client, &admin, &spender).is_none());
+    assert!(!last_call_emitted(&env, "approve"));
+    assert!(!last_call_emitted(&env, "inc_alw"));
+}
+
+#[test]
+fn test_increase_allowance_on_expired_approval_is_rejected() {
+    let (env, client, admin) = setup_token_env();
+    initialize_token(&client, &env, &admin, 1_000_000);
+    let spender = Address::generate(&env);
+
+    let expiry = env.ledger().sequence() + 5;
+    client.approve(&admin, &spender, &500, &expiry);
+    set_ledger_sequence(&env, expiry + 1);
+
+    assert_eq!(
+        client.try_increase_allowance(&admin, &spender, &100),
+        Err(Ok(crate::TokenError::InsufficientAllowance)),
+    );
+
+    // The expired entry is left untouched and still reads as 0.
+    assert_eq!(client.allowance(&admin, &spender), 0);
+    let raw = raw_allowance(&env, &client, &admin, &spender).unwrap();
+    assert_eq!(raw.amount, 500);
+    assert_eq!(raw.expiration_ledger, expiry);
+    assert!(!last_call_emitted(&env, "approve"));
+    assert!(!last_call_emitted(&env, "inc_alw"));
+}
+
+#[test]
+fn test_increase_allowance_on_live_approval_keeps_expiry() {
+    let (env, client, admin) = setup_token_env();
+    initialize_token(&client, &env, &admin, 1_000_000);
+    let spender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+
+    let expiry = env.ledger().sequence() + 100;
+    client.approve(&admin, &spender, &500, &expiry);
+
+    client.increase_allowance(&admin, &spender, &100);
+
+    // The SEP-41 approve event reports the new amount with the original expiry.
+    let (_topics, data) = find_sep41_event(&env, "approve").expect("approve event");
+    let (amount, expiration): (i128, u32) = TryFromVal::try_from_val(&env, &data).unwrap();
+    assert_eq!(amount, 600);
+    assert_eq!(expiration, expiry);
+    assert!(last_call_emitted(&env, "inc_alw"));
+
+    assert_eq!(client.allowance(&admin, &spender), 600);
+    let raw = raw_allowance(&env, &client, &admin, &spender).unwrap();
+    assert_eq!(raw.amount, 600);
+    assert_eq!(raw.expiration_ledger, expiry);
+
+    // The increased allowance is actually spendable.
+    client.transfer_from(&spender, &admin, &recipient, &600);
+    assert_eq!(client.balance(&recipient), 600);
+    assert_eq!(client.allowance(&admin, &spender), 0);
+}
+
+#[test]
+fn test_increase_allowance_on_expiration_ledger_is_still_live() {
+    let (env, client, admin) = setup_token_env();
+    initialize_token(&client, &env, &admin, 1_000_000);
+    let spender = Address::generate(&env);
+
+    let expiry = env.ledger().sequence() + 5;
+    client.approve(&admin, &spender, &500, &expiry);
+
+    // `expiration_ledger` is inclusive, matching `allowance()`.
+    set_ledger_sequence(&env, expiry);
+    client.increase_allowance(&admin, &spender, &1);
+    assert_eq!(client.allowance(&admin, &spender), 501);
+
+    set_ledger_sequence(&env, expiry + 1);
+    assert_eq!(
+        client.try_increase_allowance(&admin, &spender, &1),
+        Err(Ok(crate::TokenError::InsufficientAllowance)),
+    );
+}
